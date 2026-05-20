@@ -13,6 +13,7 @@ import FuzzySearch from 'fuzzy-search';
 
 const isWindows = process.platform === 'win32';
 const commandLineMargins = 4;
+const processGroupSymbol = Symbol('processGroup');
 
 const PROCESS_EXITED_MIN_INTERVAL = 5;
 const PROCESS_EXITED_MAX_INTERVAL = 1280;
@@ -117,6 +118,53 @@ const renderProcessForDisplay = (process_, flags, memoryThreshold, cpuThreshold)
 	};
 };
 
+const isProcessGroup = item => item?.[processGroupSymbol] === true;
+
+const groupProcessesByName = processes => {
+	const byName = new Map();
+	const grouped = [];
+
+	for (const process_ of processes) {
+		if (byName.has(process_.name)) {
+			byName.get(process_.name).processes.push(process_);
+		} else {
+			const group = {
+				[processGroupSymbol]: true,
+				name: process_.name,
+				processes: [process_],
+			};
+			byName.set(process_.name, group);
+			grouped.push(group);
+		}
+	}
+
+	return grouped.map(group => group.processes.length === 1 ? group.processes[0] : group);
+};
+
+const renderProcessGroupForDisplay = (group, flags, memoryThreshold, cpuThreshold) => {
+	const lineLength = process.stdout.columns || 80;
+	const memory = group.processes.reduce((total, process_) => total + (process_.memory ?? 0), 0);
+	const cpu = group.processes.reduce((total, process_) => total + (process_.cpu ?? 0), 0);
+	const memoryText = memory > memoryThreshold ? ` 🐏${renderPercentage(memory)}` : '';
+	const cpuText = cpu > cpuThreshold ? `🚦${renderPercentage(cpu)}` : '';
+	const processCount = `${group.processes.length} processes`;
+	const margins = commandLineMargins + processCount.length + memoryText.length + cpuText.length;
+	const length = lineLength - margins;
+	const name = cliTruncate(group.name, length, {position: 'middle', preferTruncationOnSpace: true});
+	const extraMargin = 2;
+	const spacer = lineLength === process.stdout.columns ? ''.padEnd(length - name.length - extraMargin) : '';
+
+	return {
+		name: `${name} ${chalk.dim(processCount)}${spacer}${cpuText}${memoryText}`,
+		value: group,
+	};
+};
+
+const renderProcessOrGroupForDisplay = (item, flags, memoryThreshold, cpuThreshold) =>
+	isProcessGroup(item)
+		? renderProcessGroupForDisplay(item, flags, memoryThreshold, cpuThreshold)
+		: renderProcessForDisplay(item, flags, memoryThreshold, cpuThreshold);
+
 const searchProcessesByPort = (processes, port) => processes.filter(process_ => process_.ports.includes(port));
 
 const searchProcessByPid = (processes, pid) => processes.find(process_ => String(process_.pid) === pid);
@@ -145,7 +193,9 @@ const searchProcessesByName = (processes, term, searcher, flags = {}) => {
 	// Fuzzy matches (excluding all exact/starts/contains matches)
 	// Keep fuzzy search case-insensitive for better UX
 	const matchedPids = new Set([...exactMatches, ...startsWithMatches, ...containsMatches].map(process_ => process_.pid));
-	const fuzzyResults = searcher.search(term).filter(process_ => !matchedPids.has(process_.pid));
+	const searchablePids = new Set(processes.map(process_ => process_.pid));
+	const fuzzyResults = searcher.search(term)
+		.filter(process_ => searchablePids.has(process_.pid) && !matchedPids.has(process_.pid));
 
 	// Combine in priority order
 	return [...exactMatches, ...startsWithMatches, ...containsMatches, ...fuzzyResults];
@@ -174,6 +224,31 @@ const filterAndSortProcesses = (processes, term, searcher, flags) => {
 	// Search by name
 	return searchProcessesByName(filtered, term, searcher, flags);
 };
+
+const promptProcessGroup = async (group, flags, memoryThreshold, cpuThreshold) => {
+	const {selectedProcesses} = await inquirer.prompt([{
+		type: 'list',
+		name: 'selectedProcesses',
+		message: `Kill ${group.name}:`,
+		choices: [
+			{
+				name: `All ${group.processes.length} processes`,
+				value: group.processes.map(process_ => process_.pid),
+			},
+			...group.processes.map(process_ => ({
+				...renderProcessForDisplay(process_, flags, memoryThreshold, cpuThreshold),
+				value: process_.pid,
+			})),
+		],
+	}]);
+
+	return selectedProcesses;
+};
+
+const resolveSelectedProcesses = async (selectedProcessOrGroup, flags, memoryThreshold, cpuThreshold) =>
+	isProcessGroup(selectedProcessOrGroup)
+		? promptProcessGroup(selectedProcessOrGroup, flags, memoryThreshold, cpuThreshold)
+		: selectedProcessOrGroup;
 
 const handleFkillError = async (inputs, flags = {}) => {
 	const shouldForceKill = await promptForceKill(inputs, 'Error killing process.');
@@ -261,11 +336,13 @@ const listProcesses = async (processes, flags) => {
 		pageSize: 10,
 		async source(term = '') {
 			const matchingProcesses = filterAndSortProcesses(processes, term, searcher, flags);
-			return matchingProcesses.map(process_ => renderProcessForDisplay(process_, flags, memoryThreshold, cpuThreshold));
+			return groupProcessesByName(matchingProcesses)
+				.map(item => renderProcessOrGroupForDisplay(item, flags, memoryThreshold, cpuThreshold));
 		},
 	});
 
-	performKillSequence(selectedPid);
+	const selectedProcesses = await resolveSelectedProcesses(selectedPid, flags, memoryThreshold, cpuThreshold);
+	await performKillSequence(selectedProcesses);
 };
 
 const init = async flags => {
@@ -284,4 +361,9 @@ const init = async flags => {
 	listProcesses(processesWithPorts, flags);
 };
 
-export {init, handleFkillError};
+export {
+	init,
+	handleFkillError,
+	groupProcessesByName,
+	isProcessGroup,
+};

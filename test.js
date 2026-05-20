@@ -6,6 +6,7 @@ import delay from 'delay';
 import noopProcess from 'noop-process';
 import {processExists} from 'process-exists';
 import getPort from 'get-port';
+import {groupProcessesByName, isProcessGroup} from './interactive.js';
 
 const noopProcessKilled = async (t, pid) => {
 	// Ensure the noop process has time to exit
@@ -22,6 +23,28 @@ test('pid', async t => {
 	const pid = await noopProcess();
 	await execa('./cli.js', ['--force', pid]);
 	await noopProcessKilled(t, pid);
+});
+
+test('groups processes with the same name', t => {
+	const processes = [
+		{name: 'node', pid: 1, ports: []},
+		{name: 'python', pid: 2, ports: []},
+		{name: 'node', pid: 3, ports: []},
+	];
+	const groupedProcesses = groupProcessesByName(processes);
+
+	t.true(isProcessGroup(groupedProcesses[0]));
+	t.deepEqual(groupedProcesses[0].processes.map(process_ => process_.pid), [1, 3]);
+	t.is(groupedProcesses[1], processes[1]);
+});
+
+test('does not group unique processes', t => {
+	const processes = [
+		{name: 'node', pid: 1, ports: []},
+		{name: 'python', pid: 2, ports: []},
+	];
+
+	t.deepEqual(groupProcessesByName(processes), processes);
 });
 
 // TODO: Upgrading AVA to latest caused this to not finish. Unclear why.
